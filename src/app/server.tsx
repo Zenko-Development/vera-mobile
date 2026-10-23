@@ -70,7 +70,7 @@ function ServerForm({ initialUrl, hasCredentials, alreadyConfigured, nextRoute }
               editable={!saving}
             />
             <ErrorBanner message={error} />
-            <Button title={saving ? 'Сохраняем…' : alreadyConfigured ? 'Сохранить и продолжить' : 'Продолжить'} loading={saving} onPress={() => void continueSetup()} />
+            <Button title={saving ? 'Проверяем сервер…' : alreadyConfigured ? 'Проверить и сохранить' : 'Проверить и продолжить'} loading={saving} onPress={() => void continueSetup()} />
           </View>
           <Text style={[styles.note, { color: colors.muted }]}>Путь /api/v1 будет добавлен автоматически, если он не указан.</Text>
         </View>

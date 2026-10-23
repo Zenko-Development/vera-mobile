@@ -13,7 +13,7 @@ import type {
   EmergencyCall,
   TrackingPolicy,
 } from '@/api/types';
-import { getApiBaseUrl, getServerUrl, setRuntimeServerUrl } from '@/config/api';
+import { getApiBaseUrl, getApiBaseUrlForServer, getServerUrl, normalizeServerUrl, setRuntimeServerUrl } from '@/config/api';
 import { startBackgroundTracking, stopBackgroundTracking, subscribeToLocationIssue } from '@/services/location-task';
 
 type SessionContextValue = {
@@ -198,10 +198,31 @@ export function SessionProvider({ children }: PropsWithChildren) {
   const saveServerUrl = useCallback(async (value: string) => {
     let previousApiBaseUrl: string | null = null;
     try { previousApiBaseUrl = getApiBaseUrl(); } catch { /* No previous server. */ }
-    const normalized = setRuntimeServerUrl(value);
-    if (!normalized) throw new Error('Введите URL сервера.');
-    const nextApiBaseUrl = getApiBaseUrl();
+    const normalized = normalizeServerUrl(value);
+    const nextApiBaseUrl = getApiBaseUrlForServer(normalized);
+    const controller = new AbortController();
+    const pingTimer = setTimeout(() => controller.abort(), 10_000);
+    debugLog('SESSION', 'checking server before saving URL', {
+      endpoint: `${nextApiBaseUrl}/ping`,
+      authorization_attached: false,
+    });
+    try {
+      await rawRequest<unknown>(
+        `${nextApiBaseUrl}/ping`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        },
+        0,
+      );
+    } finally {
+      clearTimeout(pingTimer);
+    }
+    debugLog('SESSION', 'server check succeeded', { endpoint: `${nextApiBaseUrl}/ping` });
+
     await writeSecureJson(storageKeys.serverUrl, normalized);
+    setRuntimeServerUrl(normalized);
     if (previousApiBaseUrl && previousApiBaseUrl !== nextApiBaseUrl) {
       await stopBackgroundTracking().catch(() => undefined);
       await Promise.all([

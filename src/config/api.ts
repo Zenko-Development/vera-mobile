@@ -32,7 +32,11 @@ export function getServerUrl() {
 }
 
 export function getApiBaseUrl() {
-  const normalized = getServerUrl();
+  return getApiBaseUrlForServer(getServerUrl());
+}
+
+export function getApiBaseUrlForServer(value: string) {
+  const normalized = normalizeServerUrl(value);
   return normalized.endsWith('/api/v1') ? normalized : `${normalized}/api/v1`;
 }
 
