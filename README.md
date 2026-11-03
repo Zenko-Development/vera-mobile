@@ -43,6 +43,20 @@ npx expo start --clear
 
 Never enable this flag in a shared or production build. Remove it after debugging.
 
+### Android location and maps
+
+On Android, Expo Go supports the app's foreground location flow. Expo Go does
+not support the foreground/background location services used for continuous
+tracking, so the app deliberately falls back to updates while it is open. Use
+an EAS development build to verify background tracking.
+
+The Android and web map bundles the Leaflet engine with the app, so the route,
+markers, and an offline schematic background open without downloading map code.
+When a network is available, the default OpenStreetMap raster tiles replace the
+schematic background. No Google Maps API key or WebGL support is required.
+Hospital geocoding and precise road routing still require network access to
+Nominatim and OSRM respectively; a straight route remains available offline.
+
 In the output, you'll find options to open the app in a
 
 - [development build](https://docs.expo.dev/develop/development-builds/introduction/)

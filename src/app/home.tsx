@@ -37,7 +37,9 @@ export default function CallsScreen() {
   }, [activeCall]);
 
   useEffect(() => {
-    const timer = setTimeout(() => void loadHistory(), 0);
+    const timer = setTimeout(() => {
+      void loadHistory().catch((caught) => setError(errorMessage(caught, 'Не удалось загрузить историю вызовов')));
+    }, 0);
     return () => clearTimeout(timer);
   }, [loadHistory]);
 

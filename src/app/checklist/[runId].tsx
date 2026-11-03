@@ -106,7 +106,9 @@ export default function ChecklistFormScreen() {
   }
 
   async function complete() {
-    await sendCurrentLocation();
+    // A denied permission or unavailable GPS must not block saving the medical result.
+    // The map screen keeps a separate retry action for obtaining a fresh point.
+    await sendCurrentLocation().catch(() => undefined);
     const response = await authorizedRequest<ApiEnvelope<{ run: ChecklistRun; result: ChecklistResult }>>(`/checklist-runs/${runId}/complete`, {
       method: 'POST', idempotent: true,
     });

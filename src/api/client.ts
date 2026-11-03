@@ -30,6 +30,7 @@ type PendingMutation = {
   body: string;
 };
 type MutationOutbox = Record<string, PendingMutation>;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 let outboxQueue: Promise<void> = Promise.resolve();
 
 function withOutbox<T>(operation: () => Promise<T>): Promise<T> {
@@ -98,9 +99,14 @@ export async function rawRequest<T>(
   attempt = 1,
 ): Promise<T> {
   const startedAt = Date.now();
+  const timeoutController = options.signal ? null : new AbortController();
+  const timeout = timeoutController
+    ? setTimeout(() => timeoutController.abort(), DEFAULT_REQUEST_TIMEOUT_MS)
+    : null;
+  const requestOptions = timeoutController ? { ...options, signal: timeoutController.signal } : options;
   debugLog('API', `${requestId} → request`, { ...describeRequest(url, options), attempt });
   try {
-    const response = await fetch(url, options);
+    const response = await fetch(url, requestOptions);
     const payload = await parseResponse(response);
     if (!response.ok) {
       const message =
@@ -142,6 +148,8 @@ export async function rawRequest<T>(
       return rawRequest<T>(url, options, retries - 1, requestId, attempt + 1);
     }
     throw error;
+  } finally {
+    if (timeout) clearTimeout(timeout);
   }
 }
 

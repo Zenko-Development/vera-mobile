@@ -4,10 +4,11 @@ import { MonitorCog, Palette, Settings2, Tablet, Trash2 } from 'lucide-react-nat
 import { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 
+import { errorMessage } from '@/api/client';
 import { AppShell } from '@/components/app-shell';
 import { AppText as Text } from '@/components/app-text';
 import { confirmAction } from '@/components/confirm-action';
-import { Button, Card, Icon, StatusPill, iconNames } from '@/components/vera-ui';
+import { Button, Card, ErrorBanner, Icon, StatusPill, iconNames } from '@/components/vera-ui';
 import { PageHeader } from '@/components/web-layout';
 import { getApiBaseUrl } from '@/config/api';
 import { useSession } from '@/session/session-provider';
@@ -21,6 +22,7 @@ export default function SettingsScreen() {
   const { ready, session, credentials, activeCall, logout, forgetDevice } = useSession();
   const [activeTab, setActiveTab] = useState<Tab>('general');
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const apiBaseUrl = configuredApiUrl();
   if (ready && !session) return <Redirect href="/login" />;
 
@@ -28,9 +30,32 @@ export default function SettingsScreen() {
     if (activeCall) return;
     confirmAction({ title: 'Завершить смену?', message: 'Для новой смены потребуется снова указать номер машины.', confirmText: 'Завершить', destructive: true, onConfirm: () => void performLogout() });
   }
-  async function performLogout() { setLoading(true); await logout(); router.replace('/login'); }
+  async function performLogout() {
+    setLoading(true);
+    setError(null);
+    try {
+      await logout();
+      router.replace('/login');
+    } catch (caught) {
+      setError(errorMessage(caught, 'Не удалось завершить смену'));
+    } finally {
+      setLoading(false);
+    }
+  }
   function confirmForget() {
-    confirmAction({ title: 'Сбросить подключение?', message: 'ID устройства и секрет будут удалены с планшета. Для повторного подключения понадобятся данные администратора.', confirmText: 'Сбросить', destructive: true, onConfirm: () => void (async () => { setLoading(true); await forgetDevice(); router.replace('/setup'); })() });
+    confirmAction({ title: 'Сбросить подключение?', message: 'ID устройства и секрет будут удалены с планшета. Для повторного подключения понадобятся данные администратора.', confirmText: 'Сбросить', destructive: true, onConfirm: () => void performForget() });
+  }
+  async function performForget() {
+    setLoading(true);
+    setError(null);
+    try {
+      await forgetDevice();
+      router.replace('/setup');
+    } catch (caught) {
+      setError(errorMessage(caught, 'Не удалось сбросить подключение'));
+    } finally {
+      setLoading(false);
+    }
   }
 
   const narrow = height >= width || width < 900;
@@ -38,6 +63,7 @@ export default function SettingsScreen() {
     <AppShell>
       <View style={styles.page}>
         <PageHeader title="Настройки" />
+        <ErrorBanner message={error} />
         <View style={[styles.panel, { backgroundColor: colors.card, borderColor: colors.border }, narrow && styles.panelNarrow]}>
           <ScrollView horizontal={narrow} showsHorizontalScrollIndicator={false} style={[styles.tabs, { borderColor: colors.border }, narrow && styles.tabsNarrow]} contentContainerStyle={[styles.tabsContent, narrow && styles.tabsContentNarrow]}>
             <TabButton title="Общее" icon={Settings2} active={activeTab === 'general'} onPress={() => setActiveTab('general')} />

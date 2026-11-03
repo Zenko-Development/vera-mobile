@@ -107,6 +107,8 @@ export type ArrivalEstimate = {
   hospital_id: string;
   hospital_name: string;
   hospital_address: string;
+  hospital_latitude?: number | null;
+  hospital_longitude?: number | null;
   vehicle_id: string;
   car_number: string;
   location_captured_at: string;
@@ -146,6 +148,8 @@ export type DestinationCandidate = {
   hospital_id: string;
   name: string;
   address: string;
+  latitude?: number | null;
+  longitude?: number | null;
   position: number;
   created_at: string;
   operating_rooms: DestinationOperatingRoom[];

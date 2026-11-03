@@ -16,6 +16,7 @@ import { ErrorBanner } from '@/components/vera-ui';
 import { PageHeader } from '@/components/web-layout';
 import { geocodeHospital } from '@/services/geocoding';
 import { sendCurrentLocation, stopBackgroundTracking } from '@/services/location-task';
+import { toCoordinatePoint } from '@/services/location-utils';
 import { useSession } from '@/session/session-provider';
 import { palette, useVeraTheme } from '@/theme/vera-theme';
 
@@ -30,6 +31,7 @@ export default function MapScreen() {
   const [destination, setDestination] = useState<Destination | null>(null);
   const [eta, setEta] = useState<ArrivalEstimate | null>(null);
   const [location, setLocation] = useState<CallLocation | null>(null);
+  const [currentDeviceLocation, setCurrentDeviceLocation] = useState<{ callId: string; point: MapPoint } | null>(null);
   const [hospitalPoint, setHospitalPoint] = useState<MapPoint | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -41,6 +43,10 @@ export default function MapScreen() {
     () => destination?.candidates.find((candidate) => candidate.hospital_id === destination.selected_hospital_id) ?? null,
     [destination],
   );
+  const serverVehiclePoint = useMemo(() => toCoordinatePoint(location), [location]);
+  const vehiclePoint = currentDeviceLocation && currentDeviceLocation.callId === activeCall?.id
+    ? currentDeviceLocation.point
+    : serverVehiclePoint;
 
   const load = useCallback(async (quiet = false) => {
     if (!activeCall) return;
@@ -55,10 +61,14 @@ export default function MapScreen() {
       ]);
       setDestination(destinationData); setResult(resultData); setEta(etaData); setLocation(locationData); setError(null);
       const selected = etaData ? { name: etaData.hospital_name, address: etaData.hospital_address } : selectedHospital(destinationData);
-      if ((destinationData?.status === 'selected' || etaData) && selected.address) {
-        setHospitalPoint(await geocodeHospital(selected.address, selected.name));
+      const pointFromApi = selectedHospitalPoint(destinationData, etaData);
+      if ((destinationData?.status === 'selected' || etaData) && (pointFromApi || selected.address)) {
+        setHospitalPoint(pointFromApi ?? (selected.address ? await geocodeHospital(selected.address, selected.name) : null));
         await patchCallHistory(activeCall.id, { hospitalName: selected.name, resultTitle: resultData?.title });
-      } else if (resultData) await patchCallHistory(activeCall.id, { resultTitle: resultData.title });
+      } else {
+        setHospitalPoint(null);
+        if (resultData) await patchCallHistory(activeCall.id, { resultTitle: resultData.title });
+      }
     } catch (caught) { if (!quiet) setError(errorMessage(caught, 'Не удалось загрузить карту')); }
     finally { if (!quiet) setLoading(false); }
   }, [activeCall, lastRunId, params.runId]);
@@ -69,13 +79,28 @@ export default function MapScreen() {
 
   async function resolve() {
     if (!activeCall) return; setLoading(true); setError(null);
-    try { await sendCurrentLocation(); const response = await authorizedRequest<ApiEnvelope<Destination>>(`/emergency-calls/${activeCall.id}/destination/resolve`, { method: 'POST', idempotent: true }); setDestination(response.data); await load(true); }
+    try {
+      const current = await sendCurrentLocation().catch(() => null);
+      const point = current ? toCoordinatePoint(current.coords) : null;
+      if (point) setCurrentDeviceLocation({ callId: activeCall.id, point });
+      const response = await authorizedRequest<ApiEnvelope<Destination>>(`/emergency-calls/${activeCall.id}/destination/resolve`, { method: 'POST', idempotent: true });
+      setDestination(response.data);
+      await load(true);
+    }
     catch (caught) { setError(errorMessage(caught, 'Не удалось подобрать больницу')); }
     finally { setLoading(false); }
   }
   async function select(candidate: DestinationCandidate) {
     if (!activeCall) return; setLoading(true); setError(null);
-    try { const response = await authorizedRequest<ApiEnvelope<Destination>>(`/emergency-calls/${activeCall.id}/destination/select`, { method: 'POST', idempotent: true, body: JSON.stringify({ hospital_id: candidate.hospital_id }) }); setDestination(response.data); await patchCallHistory(activeCall.id, { hospitalName: candidateName(candidate) }); await sendCurrentLocation().catch(() => undefined); await load(true); }
+    try {
+      const response = await authorizedRequest<ApiEnvelope<Destination>>(`/emergency-calls/${activeCall.id}/destination/select`, { method: 'POST', idempotent: true, body: JSON.stringify({ hospital_id: candidate.hospital_id }) });
+      setDestination(response.data);
+      await patchCallHistory(activeCall.id, { hospitalName: candidateName(candidate) });
+      const current = await sendCurrentLocation().catch(() => null);
+      const point = current ? toCoordinatePoint(current.coords) : null;
+      if (point) setCurrentDeviceLocation({ callId: activeCall.id, point });
+      await load(true);
+    }
     catch (caught) {
       setError(caught instanceof ApiError && caught.status === 409
         ? 'Эту больницу сейчас нельзя выбрать: направление изменилось или кандидат не соответствует условиям маршрута. Обновите данные и выберите другой центр.'
@@ -85,7 +110,12 @@ export default function MapScreen() {
   }
   async function refreshPosition() {
     setLoading(true); setError(null);
-    try { await sendCurrentLocation(); await load(true); }
+    try {
+      const current = await sendCurrentLocation();
+      const point = toCoordinatePoint(current.coords);
+      if (point && activeCall) setCurrentDeviceLocation({ callId: activeCall.id, point });
+      await load(true);
+    }
     catch (caught) { setError(errorMessage(caught, 'Не удалось обновить геопозицию')); }
     finally { setLoading(false); }
   }
@@ -102,7 +132,6 @@ export default function MapScreen() {
     } catch (caught) { setError(errorMessage(caught, `Не удалось ${mode === 'complete' ? 'завершить' : 'отменить'} вызов`)); setLoading(false); }
   }
 
-  const vehiclePoint = location ? { latitude: location.latitude, longitude: location.longitude } : null;
   return (
     <AppShell>
       <View style={styles.page}>
@@ -159,6 +188,13 @@ function RoomStatus({ room }: { room: DestinationOperatingRoom }) {
 }
 async function optionalRequest<T>(path: string) { try { return (await authorizedRequest<ApiEnvelope<T>>(path)).data; } catch (error) { if (error instanceof ApiError && error.status === 404) return null; throw error; } }
 function selectedHospital(destination: Destination | null) { const candidate = destination?.candidates.find((item) => item.hospital_id === destination.selected_hospital_id); return { name: candidate?.name ?? 'Выбранный сосудистый центр', address: candidate?.address ?? '' }; }
+function selectedHospitalPoint(destination: Destination | null, eta: ArrivalEstimate | null) {
+  const candidate = destination?.candidates.find((item) => item.hospital_id === destination.selected_hospital_id);
+  const candidatePoint = toCoordinatePoint(candidate);
+  if (candidatePoint && (candidatePoint.latitude !== 0 || candidatePoint.longitude !== 0)) return candidatePoint;
+  const etaPoint = toCoordinatePoint({ latitude: eta?.hospital_latitude, longitude: eta?.hospital_longitude });
+  return etaPoint && (etaPoint.latitude !== 0 || etaPoint.longitude !== 0) ? etaPoint : null;
+}
 function candidateName(candidate: DestinationCandidate) { return candidate.name || 'Сосудистый центр'; }
 function candidateAddress(candidate: DestinationCandidate) { return candidate.address || 'Адрес не указан'; }
 function operatingRoomStatus(status: DestinationOperatingRoom['status']) {

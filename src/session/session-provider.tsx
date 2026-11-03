@@ -189,7 +189,13 @@ export function SessionProvider({ children }: PropsWithChildren) {
       }
       if (mounted) setReady(true);
     }
-    void bootstrap();
+    void bootstrap().catch((error) => {
+      debugLog('SESSION', 'bootstrap failed', { message: errorMessage(error) }, 'error');
+      if (mounted) {
+        setSession(null);
+        setReady(true);
+      }
+    });
     return () => {
       mounted = false;
     };

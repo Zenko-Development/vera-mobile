@@ -1,3 +1,4 @@
+import Constants from 'expo-constants';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { Alert, Platform } from 'react-native';
@@ -6,6 +7,7 @@ import { ApiError, authorizedRequest, errorMessage } from '@/api/client';
 import { debugLog } from '@/api/debug';
 import { readSecureJson, storageKeys, writeSecureJson } from '@/api/storage';
 import type { ApiEnvelope, TrackingPolicy } from '@/api/types';
+import { isValidCoordinatePoint, locationAvailabilityMessage, shouldRequestForegroundPermission } from '@/services/location-utils';
 
 export const LOCATION_TASK = 'vera-active-call-location';
 
@@ -25,6 +27,7 @@ let activePolicySignature: string | null = null;
 let locationSubmissionQueue: Promise<void> = Promise.resolve();
 let trackingOperationQueue: Promise<void> = Promise.resolve();
 let backgroundPermissionPrompted = false;
+let currentLocationRequest: Promise<Location.LocationObject> | null = null;
 
 function publishIssues() {
   const message = locationIssues.size ? [...locationIssues.values()].join(' ') : null;
@@ -62,12 +65,17 @@ function submitLocation(location: Location.LocationObject) {
 }
 
 async function submitLocationNow(location: Location.LocationObject) {
+  if (!isValidLocation(location)) {
+    const message = 'GPS вернул некорректные координаты. Точка не использована.';
+    setIssue('service', message);
+    throw new Error(message);
+  }
   const [callId, policy] = await Promise.all([
     readSecureJson<string>(storageKeys.activeCallId),
     readSecureJson<TrackingPolicy>(storageKeys.trackingPolicy),
   ]);
   const accuracy = location.coords.accuracy;
-  if (accuracy === null) {
+  if (accuracy === null || !Number.isFinite(accuracy) || accuracy < 0) {
     const message = 'GPS не сообщил точность координат. Точка не отправлена.';
     setIssue('accuracy', message);
     throw new Error(message);
@@ -213,7 +221,13 @@ async function startForegroundTracking(policy: TrackingPolicy, hasActiveCall: bo
       timeInterval: interval,
       distanceInterval: 0,
     },
-    (location) => handleForegroundLocation(location, interval),
+    (location) => {
+      if (!isValidLocation(location)) {
+        setIssue('service', 'GPS вернул некорректные координаты. Ожидаем следующую точку.');
+        return;
+      }
+      handleForegroundLocation(location, interval);
+    },
     (message) => setIssue('service', `Не удалось получить геопозицию: ${message}`),
   );
   activePolicySignature = policySignature(policy, hasActiveCall);
@@ -253,7 +267,7 @@ async function startTracking(policy: TrackingPolicy, hasActiveCall: boolean) {
   const signature = policySignature(policy, hasActiveCall);
   if (activePolicySignature === signature) {
     if (foregroundSubscription) return true;
-    if (Platform.OS !== 'web' && await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK)) return true;
+    if (canUseBackgroundLocation() && await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK)) return true;
   }
 
   await stopTrackingResources();
@@ -277,7 +291,7 @@ async function startTracking(policy: TrackingPolicy, hasActiveCall: boolean) {
     return true;
   }
 
-  const foreground = await Location.requestForegroundPermissionsAsync();
+  const foreground = await requestForegroundPermission(false);
   debugLog('GPS', 'foreground permission result', { granted: foreground.granted, status: foreground.status });
   if (!foreground.granted) {
     setIssue('permission', 'Разрешите доступ к геопозиции для передачи позиции планшета.');
@@ -285,50 +299,68 @@ async function startTracking(policy: TrackingPolicy, hasActiveCall: boolean) {
   }
   setIssue('permission', null);
 
+  const servicesEnabled = await Location.hasServicesEnabledAsync();
+  const availabilityIssue = locationAvailabilityMessage(true, servicesEnabled);
+  if (availabilityIssue) {
+    setIssue('service', availabilityIssue);
+    return false;
+  }
+
   try {
-    const initialLocation = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+    const initialLocation = await getCurrentLocationWithTimeout();
     await submitLocation(initialLocation);
   } catch (caught) {
     reportLocationError(caught, 'Не удалось отправить начальную GPS-точку');
   }
 
-  const available = await Location.isBackgroundLocationAvailableAsync();
-  debugLog('GPS', 'background tracking availability', { available });
-  if (available) {
-    let background = await Location.getBackgroundPermissionsAsync();
-    if (!background.granted && !backgroundPermissionPrompted) {
-      backgroundPermissionPrompted = true;
-      const shouldOpenSettings = await explainBackgroundLocationPermission();
-      if (shouldOpenSettings) background = await Location.requestBackgroundPermissionsAsync();
-    }
-    debugLog('GPS', 'background permission result', { granted: background.granted, status: background.status });
-    if (background.granted) {
-      await Location.startLocationUpdatesAsync(LOCATION_TASK, {
-        accuracy: Location.Accuracy.High,
-        timeInterval: intervalSeconds * 1000,
-        distanceInterval: 5,
-        deferredUpdatesInterval: intervalSeconds * 1000,
-        activityType: Location.ActivityType.AutomotiveNavigation,
-        pausesUpdatesAutomatically: false,
-        showsBackgroundLocationIndicator: true,
-        foregroundService: {
-          notificationTitle: 'Вера · активная смена',
-          notificationBody: hasActiveCall
-            ? 'Геопозиция передаётся для маршрута активного вызова'
-            : 'Геопозиция планшета передаётся диспетчерской системе',
-          notificationColor: '#33BBFF',
-          killServiceOnDestroy: false,
-        },
-      });
-      activePolicySignature = signature;
-      setIssue('background', null);
-      debugLog('GPS', 'tracking mode selected', { mode: 'native background' });
-      return true;
+  if (canUseBackgroundLocation()) {
+    try {
+      const available = await Location.isBackgroundLocationAvailableAsync();
+      debugLog('GPS', 'background tracking availability', { available });
+      if (available) {
+        let background = await Location.getBackgroundPermissionsAsync();
+        if (!background.granted && !backgroundPermissionPrompted) {
+          backgroundPermissionPrompted = true;
+          const shouldOpenSettings = await explainBackgroundLocationPermission();
+          if (shouldOpenSettings) background = await Location.requestBackgroundPermissionsAsync();
+        }
+        debugLog('GPS', 'background permission result', { granted: background.granted, status: background.status });
+        if (background.granted) {
+          await Location.startLocationUpdatesAsync(LOCATION_TASK, {
+            accuracy: Location.Accuracy.High,
+            timeInterval: intervalSeconds * 1000,
+            distanceInterval: 5,
+            deferredUpdatesInterval: intervalSeconds * 1000,
+            activityType: Location.ActivityType.AutomotiveNavigation,
+            pausesUpdatesAutomatically: false,
+            showsBackgroundLocationIndicator: true,
+            foregroundService: {
+              notificationTitle: 'Вера · активная смена',
+              notificationBody: hasActiveCall
+                ? 'Геопозиция передаётся для маршрута активного вызова'
+                : 'Геопозиция планшета передаётся диспетчерской системе',
+              notificationColor: '#33BBFF',
+              killServiceOnDestroy: false,
+            },
+          });
+          activePolicySignature = signature;
+          setIssue('background', null);
+          debugLog('GPS', 'tracking mode selected', { mode: 'native background' });
+          return true;
+        }
+      }
+    } catch (caught) {
+      reportLocationError(caught, 'Фоновая геолокация недоступна');
+      debugLog('GPS', 'background tracking failed; using foreground fallback', {
+        message: errorMessage(caught, 'Unknown error'),
+      }, 'warn');
     }
   }
 
   await startForegroundTracking(policy, hasActiveCall);
-  setIssue('background', 'Фоновый доступ к геопозиции отключён. GPS передаётся только при открытом приложении.');
+  setIssue('background', isExpoGo()
+    ? 'В Expo Go GPS передаётся только при открытом приложении. Для фоновой передачи используйте development build.'
+    : 'Фоновый доступ к геопозиции отключён. GPS передаётся только при открытом приложении.');
   debugLog('GPS', 'tracking mode selected', { mode: 'native foreground fallback' }, 'warn');
   return true;
 }
@@ -361,15 +393,32 @@ async function stopTrackingResources() {
   lastForegroundAttemptAt = 0;
   activePolicySignature = null;
 
-  if (Platform.OS !== 'web' && await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK)) {
-    await Location.stopLocationUpdatesAsync(LOCATION_TASK);
+  if (canUseBackgroundLocation()) {
+    try {
+      if (await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK)) {
+        await Location.stopLocationUpdatesAsync(LOCATION_TASK);
+      }
+    } catch (caught) {
+      debugLog('GPS', 'background task cleanup failed', {
+        message: errorMessage(caught, 'Unknown error'),
+      }, 'warn');
+    }
   }
   locationIssues.clear();
   publishIssues();
   debugLog('GPS', 'tracking stopped');
 }
 
-export async function sendCurrentLocation() {
+export function sendCurrentLocation() {
+  if (!currentLocationRequest) {
+    currentLocationRequest = sendCurrentLocationNow().finally(() => {
+      currentLocationRequest = null;
+    });
+  }
+  return currentLocationRequest;
+}
+
+async function sendCurrentLocationNow() {
   debugLog('GPS', 'one-time current location requested');
   if (Platform.OS === 'web') {
     const supportError = browserLocationSupportError();
@@ -380,24 +429,71 @@ export async function sendCurrentLocation() {
     try {
       const location = await getBrowserCurrentPosition();
       setIssue('permission', null);
-      await submitLocation(location);
+      try {
+        await submitLocation(location);
+      } catch (caught) {
+        reportLocationError(caught, 'Не удалось передать геопозицию');
+      }
       return location;
     } catch (caught) {
       const message = reportBrowserLocationError(caught);
       throw new Error(message);
     }
   }
-  const permission = await Location.requestForegroundPermissionsAsync();
+  const permission = await requestForegroundPermission(true);
   if (!permission.granted) {
     const message = 'Доступ к геопозиции не предоставлен';
     setIssue('permission', message);
     throw new Error(message);
   }
   setIssue('permission', null);
-  const location = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-  const submitted = await submitLocation(location);
-  if (!submitted) throw new Error('Не удалось отправить геопозицию');
+  const servicesEnabled = await Location.hasServicesEnabledAsync();
+  const availabilityIssue = locationAvailabilityMessage(true, servicesEnabled);
+  if (availabilityIssue) {
+    setIssue('service', availabilityIssue);
+    throw new Error(availabilityIssue);
+  }
+  const location = await getCurrentLocationWithTimeout();
+  try {
+    await submitLocation(location);
+  } catch (caught) {
+    reportLocationError(caught, 'Не удалось передать геопозицию');
+  }
   return location;
+}
+
+async function requestForegroundPermission(allowReprompt: boolean) {
+  let permission = await Location.getForegroundPermissionsAsync();
+  const shouldRequest = shouldRequestForegroundPermission(permission.status, permission.canAskAgain, allowReprompt);
+  if (shouldRequest) permission = await Location.requestForegroundPermissionsAsync();
+  return permission;
+}
+
+async function getCurrentLocationWithTimeout(timeoutMs = 20_000) {
+  const lastKnown = await Location.getLastKnownPositionAsync({
+    maxAge: 60_000,
+    requiredAccuracy: 500,
+  }).catch(() => null);
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('Истекло время ожидания GPS. Проверьте системную службу геолокации.')), timeoutMs);
+      }),
+    ]);
+  } catch (caught) {
+    if (lastKnown && isValidLocation(lastKnown)) {
+      debugLog('GPS', 'current position unavailable; using recent last-known position', {
+        age_ms: Date.now() - lastKnown.timestamp,
+        coordinates: '[REDACTED]',
+      }, 'warn');
+      return lastKnown;
+    }
+    throw caught;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+  }
 }
 
 function browserGeolocation() {
@@ -465,4 +561,18 @@ function trackingIntervalSeconds(policy: TrackingPolicy, hasActiveCall: boolean)
 
 function policySignature(policy: TrackingPolicy, hasActiveCall: boolean) {
   return `${policy.active_call_interval_seconds}:${policy.device_location_interval_seconds ?? 30}:${policy.max_accuracy_meters}:${policy.updated_at}:${hasActiveCall}`;
+}
+
+function isValidLocation(location: Location.LocationObject) {
+  return isValidCoordinatePoint(location.coords)
+    && Number.isFinite(location.timestamp)
+    && location.timestamp > 0;
+}
+
+function isExpoGo() {
+  return Platform.OS !== 'web' && Constants.expoGoConfig !== null;
+}
+
+function canUseBackgroundLocation() {
+  return Platform.OS !== 'web' && !isExpoGo();
 }

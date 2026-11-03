@@ -7,11 +7,12 @@ import { Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
+import { errorMessage } from '@/api/client';
 import { useSession } from '@/session/session-provider';
 import { palette, useVeraTheme } from '@/theme/vera-theme';
 import { AppText as Text } from '@/components/app-text';
 import { confirmAction } from '@/components/confirm-action';
-import { WarningBanner } from '@/components/vera-ui';
+import { ErrorBanner, WarningBanner } from '@/components/vera-ui';
 
 const items = [
   { href: '/home', label: 'Вызовы', icon: Activity },
@@ -27,6 +28,7 @@ export function AppShell({ children }: PropsWithChildren) {
   const showClock = width >= 840;
   const { activeCall, activeRun, locationIssue, logout } = useSession();
   const [time, setTime] = useState(new Date());
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     const interval = setInterval(() => setTime(new Date()), 1_000);
@@ -47,7 +49,15 @@ export function AppShell({ children }: PropsWithChildren) {
       });
       return;
     }
-    confirmAction({ title: 'Выйти из системы?', message: 'Для продолжения работы потребуется снова открыть смену.', confirmText: 'Выйти', destructive: true, onConfirm: () => void (async () => { await logout(); router.replace('/login'); })() });
+    confirmAction({
+      title: 'Выйти из системы?',
+      message: 'Для продолжения работы потребуется снова открыть смену.',
+      confirmText: 'Выйти',
+      destructive: true,
+      onConfirm: () => void logout()
+        .then(() => router.replace('/login'))
+        .catch((error) => setActionError(errorMessage(error, 'Не удалось завершить смену'))),
+    });
   }
 
   return (
@@ -95,6 +105,7 @@ export function AppShell({ children }: PropsWithChildren) {
             </View> : null}
           </View>
           {children}
+          <ErrorBanner message={actionError} />
           <WarningBanner message={locationIssue} />
         </View>
       </View>
